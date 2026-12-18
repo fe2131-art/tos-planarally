@@ -1,0 +1,130 @@
+# ============================================================
+# PlanarAlly v2026.2 (#874, wave99 draft, rev.2 after Worker A
+# cross-check 2026-12-18 18:45)
+# - Upstream image kruptein/planarally:v2026.2 (Hub tag verified
+#   by Worker A 2026-12-18: amd64 186,919,296 B / arm64
+#   180,258,752 B, manifest digest sha256:f3fcc49a25e1...;
+#   per-arch digests amd64 sha256:f734d1c5f1a0... / arm64
+#   sha256:3506ff155313...; pushed 2026-09-13; latest points
+#   at the same manifest). MIT (LICENSE raw checked, 1,076 B,
+#   Copyright (c) 2018 Darragh Van Tichelen; saved by Worker A
+#   as upstream-874-LICENSE.txt).
+# - Single container, one published port: the virtual tabletop
+#   web UI (8000 inside the container) at http://<NAS>:19477/.
+#   TRPG virtual battlemap: dynamic lighting, player vision,
+#   layers, floors, initiative tracker, infinite canvas.
+#   README: "This tool can be used in a completely offline
+#   set-up". No external database: SQLite save file
+#   (data/planar.sqlite) in the data volume.
+# - Data layout (upstream Dockerfile + server source, tag
+#   v2026.2, verified by Worker A):
+#   Final stage ghcr.io/astral-sh/uv:python3.13-bookworm-slim,
+#   WORKDIR /planarally, EXPOSE 8000, ENTRYPOINT
+#   ["/usr/bin/dumb-init", "--"], CMD ["uv", "run",
+#   "planarally.py"], USER 9000 by default. apt adds
+#   dumb-init AND curl (so curl IS available for the
+#   healthcheck; wget is unconfirmed and unused).
+#   Dockerfile does `chown -R 9000:9000 /planarally`, so
+#   UV_CACHE_DIR=/planarally/.uv is writable as uid 9000.
+#   Three VOLUME declarations: /planarally/data (config +
+#   save file planar.sqlite; config.toml goes here),
+#   /planarally/static/assets (user-uploaded images),
+#   /planarally/static/mods (uploaded mod files).
+#   This package binds all three from ONE appdata root
+#   (/Volume1/DockerAppData/__APP_ID__/{data,assets,mods}).
+#   Binding data alone would lose uploaded assets and mods
+#   on container recreation, so all three are bound.
+# - Non-root: the image already runs as USER 9000 by default.
+#   Compose states user 9000:9000 explicitly. The entrypoint
+#   below only SEEDS config.toml (it does not replace the
+#   server start): it writes [stats] enabled = false if no
+#   config.toml exists, then execs the stock dumb-init +
+#   `uv run planarally.py`. An existing config.toml is never
+#   overwritten, so a user who re-enables stats keeps their
+#   choice.
+# - TELEMETRY (verified from source by Worker A, tag v2026.2):
+#   upstream ENABLES anonymous usage statistics by default
+#   (POST to https://stats.planarally.io once a day;
+#   server/src/stats/: enabled = True, enable_export = True,
+#   86400 s). This package disables collection with
+#   [stats] enabled = false in the seeded config.toml.
+#   Automatic update check: NONE (full source grep, no
+#   check.*update / latest-release / PyPI reference).
+#   Mail (SMTP): disabled by default (mail: None).
+#   Client fetches are all relative paths; no external host
+#   is fetched at runtime (external URLs in the client are
+#   links only). See appspec-draft.md for the disclosure.
+# - Auth (source-verified by Worker A): NO pre-configured
+#   admin user. The first user registers on the login page
+#   (POST /api/register; general.allow_signups defaults to
+#   True). An account is made admin with general.admin_user
+#   in config.toml. The seeded config does NOT set
+#   allow_signups or admin_user: the first registration must
+#   work out of the box. After the first registration the
+#   user should set allow_signups = false in config.toml
+#   (see Remarks); that step is a parent-run decision, not
+#   done silently by this package.
+# - Healthcheck: GET /api/version (unauthenticated, returns
+#   {"release": "2026.2", ...}; 500 if the VERSION file is
+#   unreadable). GET / also returns 200 unauthenticated
+#   (index.html) but is a weaker readiness signal, so the
+#   version endpoint is used. Probe is curl (present in the
+#   image per the Dockerfile apt line). Proxy variables are
+#   unset so they cannot divert the probe.
+# - No secrets are set in environment on purpose: no
+#   password, no token, no webhook URL. TZ only.
+# - No docker.sock is mounted.
+# ============================================================
+version: "3.8"
+
+services:
+  __APP_ID__:
+    image: kruptein/planarally:v2026.2
+    container_name: __APP_ID__
+    restart: unless-stopped
+    environment:
+      - TZ=Etc/UTC
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/data:/planarally/data
+      - /Volume1/DockerAppData/__APP_ID__/assets:/planarally/static/assets
+      - /Volume1/DockerAppData/__APP_ID__/mods:/planarally/static/mods
+    ports:
+      - "19477:8000"
+    user: "9000:9000"
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        cd /planarally
+        # uv honours UV_CACHE_DIR from the image ENV, but export it
+        # explicitly so the cache never falls back to a relative
+        # .uv_cache under a directory uid 9000 cannot write.
+        export UV_CACHE_DIR=/planarally/.uv
+        mkdir -p /planarally/data
+        if [ ! -f /planarally/data/config.toml ]; then
+          cat > /planarally/data/config.toml <<'CONFIG_EOF'
+        # PlanarAlly server config, seeded by this package.
+        # Upstream enables anonymous usage statistics by default
+        # (POST to stats.planarally.io once a day); this package
+        # disables collection. Delete this file to re-seed it, or
+        # edit it to change server settings (see
+        # https://www.planarally.io/server/setup/self-hosting/).
+        # After your first registration, set allow_signups = false
+        # in the [general] section so nobody else can register.
+        [stats]
+        enabled = false
+        CONFIG_EOF
+        fi
+        exec dumb-init -- uv run planarally.py
+    healthcheck:
+      test: ["CMD-SHELL", "env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY curl -fsS --max-time 5 http://127.0.0.1:8000/api/version || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+
+x-app-meta:
+  web:
+    port: 19477
+    protocol: http
